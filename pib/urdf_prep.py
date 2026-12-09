@@ -43,15 +43,20 @@ DROP_EXACT = {"b", "p", "dot", "i_major", "i_minor"}
 # Links to keep as zero-geometry frames (tool frames), even if merged into another body.
 KEEP_FRAMES = {"d01_r_palm_right", "d01_l_palm_left"}
 
-# Every body is turned into one closed, solid, watertight mesh. The value is the closing radius (m):
-# gaps and holes narrower than 2*radius are sealed (speaker holes, seams), the inside is filled, and
-# concavities wider than that stay. Larger radius = more sealing but more rounding of inner corners.
+# Every body is turned into one closed, solid, smooth, watertight mesh ("solidify").
+# value = (closing_radius_m, min_axes)
+#   closing_radius: gaps and holes narrower than 2*radius are sealed (speaker holes, seams) and the
+#                   inside is filled; inner corners get rounded by about this much.
+#   min_axes:       None, or 2. With 2, every cavity enclosed by surface on at least 2 of the 3 axes is
+#                   filled too: this fills things that are open in only ONE direction (open back, a
+#                   ring-shaped face, tubes) while notches/concavities open in two directions stay.
 SOLIDIFY = {
-    "root": 0.02,               # torso + neck
-    "a81_motor_shaft": 0.012,   # head
+    "root": (0.02, 2),              # torso + neck
+    "a81_motor_shaft": (0.012, 2),  # head
 }
-SOLIDIFY_DEFAULT = 0.006        # all other bodies: just merge into one clean solid
-MAX_FACES = 8000                # per body, keeps collision queries and sphere fitting fast
+SOLIDIFY_DEFAULT = (0.006, None)    # all other bodies: just merge into one clean solid
+MAX_FACES = 8000                    # per body, keeps collision queries and sphere fitting fast
+BLUR = 1.5                          # smoothing of the voxel mask in voxels (removes relief and stair steps)
 
 
 def dropped(name):
@@ -105,29 +110,40 @@ def add_inertial(link):
                   iyy="0.001", iyz="0", izz="0.001")
 
 
-def solidify(mesh, close_radius, pitch=None, smooth_iters=3, max_faces=MAX_FACES, max_cells=160):
-    """Closed, solid, watertight copy of `mesh`.
+def _enclosed_axes(occ):
+    """For every voxel, on how many of the 3 axes does it lie between surface voxels (on both sides)?"""
+    n = np.zeros(occ.shape, dtype=np.uint8)
+    for ax in range(3):
+        fwd = np.maximum.accumulate(occ, axis=ax)
+        bwd = np.flip(np.maximum.accumulate(np.flip(occ, ax), axis=ax), ax)
+        n += (fwd & bwd).astype(np.uint8)
+    return n
 
-    Gaps and holes narrower than ~2*close_radius are sealed and the enclosed interior is filled.
-    Concavities wider than that are kept (inner corners get rounded by ~close_radius).
+
+def solidify(mesh, close_radius, min_axes=None, pitch=None, blur=BLUR, max_faces=MAX_FACES, max_cells=130):
+    """Closed, solid, smooth, watertight copy of `mesh` (see SOLIDIFY for the parameters).
+
     The result is biased slightly outward, which is the conservative direction for collisions.
     """
     if pitch is None:
         pitch = max(close_radius / 4.0, float(mesh.extents.max()) / max_cells)
     r_vox = close_radius / pitch
-    pad = int(np.ceil(r_vox)) + 3
+    pad = int(np.ceil(r_vox)) + 4
 
     surf = mesh.voxelized(pitch)                        # also works on open meshes / triangle soups
     occ = np.pad(surf.matrix, pad)
-    dil = ndimage.distance_transform_edt(~occ) <= r_vox + 0.5    # closing = dilate, fill, erode
+
+    if min_axes:
+        occ = occ | (_enclosed_axes(occ) >= min_axes)
+
+    dil = ndimage.distance_transform_edt(~occ) <= r_vox + 0.5     # closing = dilate, fill, erode
     filled = ndimage.binary_fill_holes(dil)
     solid = ndimage.distance_transform_edt(filled) > r_vox + 0.75
 
-    verts, faces, _, _ = measure.marching_cubes(solid.astype(np.float32), level=0.5)
+    field = ndimage.gaussian_filter(solid.astype(np.float32), blur) if blur else solid.astype(np.float32)
+    verts, faces, _, _ = measure.marching_cubes(field, level=0.5)
     verts = trimesh.transformations.transform_points(verts - pad, surf.transform)
     out = trimesh.Trimesh(verts, faces, process=True)
-    if smooth_iters:
-        trimesh.smoothing.filter_taubin(out, iterations=smooth_iters)
     if max_faces:
         for target in (max_faces, 2 * max_faces, 4 * max_faces):   # keep the first watertight decimation
             if len(out.faces) <= target:
@@ -202,7 +218,8 @@ def main():
         has_mesh[t] = bool(parts)
         if parts:
             raw = trimesh.util.concatenate(parts)
-            mesh = solidify(raw, SOLIDIFY.get(t, SOLIDIFY_DEFAULT))
+            radius, min_axes = SOLIDIFY.get(t, SOLIDIFY_DEFAULT)
+            mesh = solidify(raw, radius, min_axes)
             mesh.export(OUT_MESHES / f"{t}.obj")
             hull_vol = raw.convex_hull.volume
             report[t] = (len(mesh.faces), mesh.is_watertight, mesh.volume / hull_vol if hull_vol > 0 else 0.0)
