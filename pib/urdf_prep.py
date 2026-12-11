@@ -1,4 +1,4 @@
-# pib/prep_urdf.py
+# pib/urdf_prep.py
 import math
 from collections import defaultdict
 from pathlib import Path
@@ -32,16 +32,32 @@ BAKE_POSE = {"upper_door_rotation": -math.pi / 2, "lower_door_rotation": -math.p
 # Geometry of these links is dropped (match = text before the first "_").
 # Starting list, review it against the real robot.
 DROP = {
-    "a05", "a06", "a81", "a82", "a83",                       # head internals
+    "a05", "a06", "a71s", "a77s", "a78s", "a81", "a82", "a83",                       # head internals
     "b25", "b27", "b47", "b48", "b49", "b55", "b57", "b58",  # connectors, hinges, relay, logo
     "b62", "b63", "b64", "b65", "b66", "b67",                # knobs, stickers
-    "c15", "c26", "c27", "c28", "c31", "c32", "c33", "c34",  # elbow/arm internals
-    "c41", "c51", "c52", "c60l", "c60r", "c73", "c74", "c77",
+    "c09", "c10", "c15", "c25", "c26", "c27", "c28", "c30", "c33", "c34",  # elbow/arm internals
+    "c41", "c51", "c52", "c60l", "c60r", "c61", "c63", "c73", "c74", "c77", "c79", "c80", "c81"
 }
 DROP_EXACT = {"b", "p", "dot", "i_major", "i_minor"}
 
-# Links to keep as zero-geometry frames (tool frames), even if merged into another body.
-KEEP_FRAMES = {"d01_r_palm_right", "d01_l_palm_left"}
+# Lower body: not part of the collision model, so no spheres get spent on it ("only fit the upper body").
+# Matches the text before the first "_". Here: lower ribcage (left/right) and the lower back door.
+# The arms hanging down next to the lower torso will NOT see it as an obstacle. Set to set() to keep it.
+LOWER_BODY = {} #"b43", "b46"
+
+# Hands: every mesh of these bodies is solidified on its own and nothing is closed ACROSS parts, so
+# the fingers can never fuse into a mitten. (Whole-body closing would bridge finger gaps < 2*radius.)
+PER_PART = {"d01_r_palm_right", "d01_l_palm_left"}
+PART_RADIUS = 0.002                 # only seals gaps < 4 mm inside a single part
+PART_MAX_FACES = 600                # per part
+
+# Tool frames: one zero-geometry frame per hand, fixed to the palm body. The head gets none.
+# Position defaults to the centre of the knuckle line (mean of the finger-base links in the palm frame);
+# the frame axes follow the palm link, with +z pointing from the wrist towards the fingertips.
+# Override with TOOL_XYZ / TOOL_RPY (palm frame, metres / radians), e.g. {"tool_right": (0, 0, 0.09)}.
+TOOL_FRAMES = {"tool_right": "d01_r_palm_right", "tool_left": "d01_l_palm_left"}   # name -> body
+TOOL_XYZ = {}
+TOOL_RPY = {}
 
 # Every body is turned into one closed, solid, smooth, watertight mesh ("solidify").
 # value = (closing_radius_m, min_axes)
@@ -51,8 +67,8 @@ KEEP_FRAMES = {"d01_r_palm_right", "d01_l_palm_left"}
 #                   filled too: this fills things that are open in only ONE direction (open back, a
 #                   ring-shaped face, tubes) while notches/concavities open in two directions stay.
 SOLIDIFY = {
-    "root": (0.02, 2),              # torso + neck
-    "a81_motor_shaft": (0.012, 2),  # head
+    #"root": (0.02, 2),              # torso + neck
+    #"a81_motor_shaft": (0.012, 2),  # head
 }
 SOLIDIFY_DEFAULT = (0.006, None)    # all other bodies: just merge into one clean solid
 MAX_FACES = 8000                    # per body, keeps collision queries and sphere fitting fast
@@ -60,7 +76,8 @@ BLUR = 1.5                          # smoothing of the voxel mask in voxels (rem
 
 
 def dropped(name):
-    return name.split("_")[0] in DROP or name in DROP_EXACT
+    prefix = name.split("_")[0]
+    return prefix in DROP or prefix in LOWER_BODY or name in DROP_EXACT
 
 
 def tf(origin):
@@ -68,6 +85,10 @@ def tf(origin):
     if origin is not None:
         xyz = [float(v) for v in origin.get("xyz", "0 0 0").split()]
         rpy = [float(v) for v in origin.get("rpy", "0 0 0").split()]
+    return pose(xyz, rpy)
+
+
+def pose(xyz, rpy):
     r, p, y = rpy
     Rx = np.array([[1, 0, 0], [0, math.cos(r), -math.sin(r)], [0, math.sin(r), math.cos(r)]])
     Ry = np.array([[math.cos(p), 0, math.sin(p)], [0, 1, 0], [-math.sin(p), 0, math.cos(p)]])
@@ -218,11 +239,21 @@ def main():
         has_mesh[t] = bool(parts)
         if parts:
             raw = trimesh.util.concatenate(parts)
-            radius, min_axes = SOLIDIFY.get(t, SOLIDIFY_DEFAULT)
-            mesh = solidify(raw, radius, min_axes)
-            mesh.export(OUT_MESHES / f"{t}.obj")
-            hull_vol = raw.convex_hull.volume
-            report[t] = (len(mesh.faces), mesh.is_watertight, mesh.volume / hull_vol if hull_vol > 0 else 0.0)
+            if t in PER_PART:
+                mesh = raw
+        #        solid_parts = []
+        #        for p in parts:
+        #            try:
+        #                solid_parts.append(solidify(p, PART_RADIUS, None, max_faces=PART_MAX_FACES))
+        #            except Exception:                 # degenerate part: keep it as it is
+        #                solid_parts.append(p)
+        #        mesh = trimesh.util.concatenate(solid_parts)
+        #    else:
+        #        radius, min_axes = SOLIDIFY.get(t, SOLIDIFY_DEFAULT)
+        #        mesh = solidify(raw, radius, min_axes)
+        #    mesh.export(OUT_MESHES / f"{t}.obj")
+        #    hull_vol = raw.convex_hull.volume
+        #    report[t] = (len(mesh.faces), mesh.is_watertight, mesh.volume / hull_vol if hull_vol > 0 else 0.0)
 
     # write the merged URDF
     out = ET.Element("robot", name="pib_planning")
@@ -233,14 +264,23 @@ def main():
             g = ET.SubElement(ET.SubElement(l, "visual"), "geometry")
             ET.SubElement(g, "mesh", filename=f"meshes/{t}.obj")
 
-    for name in sorted(KEEP_FRAMES):
-        if name in top and top[name] != name:
-            l = ET.SubElement(out, "link", name=name)
-            add_inertial(l)
-            j = ET.SubElement(out, "joint", name=f"{name}_frame", type="fixed")
-            set_origin(j, np.linalg.inv(T_world[top[name]]) @ T_world[name])
-            ET.SubElement(j, "parent", link=top[name])
-            ET.SubElement(j, "child", link=name)
+    tool_report = {}
+    for name, body in TOOL_FRAMES.items():
+        assert body in bodies, f"tool frame {name}: body {body} not found (is its joint in ACTIVE?)"
+        if name in TOOL_XYZ:
+            xyz = [float(v) for v in TOOL_XYZ[name]]
+        else:                                       # centre of the knuckle line, in the palm frame
+            knuckles = [n for n in bodies[body] if n.startswith("d50_")]
+            pts = [(np.linalg.inv(T_world[body]) @ T_world[n])[:3, 3] for n in knuckles]
+            xyz = [float(v) for v in np.mean(pts, axis=0)] if pts else [0.0, 0.0, 0.0]
+        rpy = list(TOOL_RPY.get(name, (0.0, 0.0, 0.0)))
+        l = ET.SubElement(out, "link", name=name)
+        add_inertial(l)
+        j = ET.SubElement(out, "joint", name=f"{name}_joint", type="fixed")
+        set_origin(j, pose(xyz, rpy))
+        ET.SubElement(j, "parent", link=body)
+        ET.SubElement(j, "child", link=name)
+        tool_report[name] = (body, xyz, rpy)
 
     for j in joints:
         if j.get("name") not in ACTIVE:
@@ -272,6 +312,10 @@ def main():
         f, w, r = report.get(t, (0, False, 0.0))
         print(f"  {t:40s} {len(members):5d} {f:6d} {str(w):>10s} {r:8.2f}")
     print("vol/hull near 1.0 = a filled solid; much lower (< ~0.5) on the torso or head = still hollow/open.")
+    for name, (body, xyz, rpy) in tool_report.items():
+        print(f"tool frame {name}: on {body}, xyz={[round(v, 4) for v in xyz]}, rpy={[round(v, 3) for v in rpy]}")
+    lower = sorted(n for n in links if n.split("_")[0] in LOWER_BODY)
+    print(f"lower body left out of the collision model: {len(lower)} links ({', '.join(sorted(set(n.split('_')[0] for n in lower)))})")
 
 
 if __name__ == "__main__":

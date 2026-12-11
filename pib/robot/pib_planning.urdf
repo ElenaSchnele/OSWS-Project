@@ -180,6 +180,30 @@
       </geometry>
     </visual>
   </link>
+  <link name="tool_right">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <mass value="1.0" />
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001" />
+    </inertial>
+  </link>
+  <joint name="tool_right_joint" type="fixed">
+    <origin xyz="-0.0246416875 0.01277485 0.07053395" rpy="0 -0 0" />
+    <parent link="d01_r_palm_right" />
+    <child link="tool_right" />
+  </joint>
+  <link name="tool_left">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <mass value="1.0" />
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001" />
+    </inertial>
+  </link>
+  <joint name="tool_left_joint" type="fixed">
+    <origin xyz="-0.028448045 -0.0034653875 0.05735255" rpy="0 -0 0" />
+    <parent link="d01_l_palm_left" />
+    <child link="tool_left" />
+  </joint>
   <joint name="central_rotator_rotation" type="revolute">
     <origin xyz="-0.0002 0.0371999932 -0.125" rpy="1.5708 -1.00704451e-16 -1.60812398e-16" />
     <parent link="c69_inner_part_outer_shoulder" />
