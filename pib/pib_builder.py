@@ -26,8 +26,11 @@ def main():
     )
 
     # optional: more spheres for the big bodies
-    # for link, d in {"root": 4.0, "a81_motor_shaft": 3.0}.items():
-    #     builder.refit_link_spheres(link, sphere_density=d)
+    for link, d in {"root": 3.5, "a81_motor_shaft": 3.0}.items():
+        builder.refit_link_spheres(link, sphere_density=d)
+
+    for link, e in {"d01_l_palm_left": 1.0, "d01_r_palm_right": 1.0}.items(): # added spheres at the fingers
+        builder.refit_link_spheres(link, sphere_density=e)
 
     builder.compute_collision_matrix(num_samples=2000)
     config = builder.build()

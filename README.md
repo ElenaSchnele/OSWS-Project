@@ -16,6 +16,9 @@ them?
 
 The robot_builder.py is a function that fits collision spheres to any given URDF. These collision spheres are required for the use of further tools like kinematic or trajectory planning. 
 Depending on how complex and detailed the URDF is, adaptions and simplifications are necessary to speed up the sphere fitting process and it's accuracy. Unnecessary small details require smaller spheres that are somewhat irrelevant to avoid collisions. This is done in the urdf_prep.py, which fuses parts together and erases small details by a shrink fit mesh.
-Fitting the spheres is done be the pib_builder.py which uses the modified URDF from the previous step. After the fitting is complete, the original builder had an option to open a viser window to have a look at the results. In this case I split the builder and the visualization in order to inspect spheres again without having to rerun the build script.
+Fitting the spheres is done be the pib_builder.py which uses the modified URDF from the previous step. Spheres in different sizes are refitted at the hands/fingers, head and upper body to provide a better representation of the robot. After the fitting is complete, the original builder had an option to open a viser window to have a look at the results. In this case I split the builder and the visualization in order to inspect spheres again without having to rerun the build script.
 
 ## solving inverse kinematics
+Solving inverse kinematics took a couple of tries to get it right. The first try (ik_planner.py) took only a cube and made the palm stick to it while the cube moved around on the table. Furthermore the head can look at the cube, when selected. Parts not needed for following the cube are frozen in the urdfs default position.
+
+To add the generated hand poses as goal poses a fresh start was necessary with a different and better designed software structure. The assumed table stays, where the object from the hand pose is placed. Then the hand poses get filtered to only test stable grasp poses. These get checked for collisions with the table and only those, which pass this second filter get used as goal poses for IK solving. 

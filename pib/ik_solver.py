@@ -10,6 +10,8 @@ Run:  python ik_planner.py
 """
 from __future__ import annotations
 
+import argparse
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -45,12 +47,32 @@ TABLE_TOP_Z: float | None = None
 TABLE_CENTER_XY = (0.0, 0.0)
 TABLE_SIZE_XY = (1.2, 0.8)
 TABLE_THICKNESS = 0.04
+TABLE_CLEARANCE = 0.002        # hand must stay at least this far [m] above the table top
+MAX_REST_POSES = 12            # max number of resting orientations (faces) of the object to try
 
 # Hand model used to draw the grasps (the URDF the grasp model was generated with).
 # Each link in `predict_transform` is drawn as that link's visual geometry at its pose.
 HAND_URDF_PATH: Path | None = None     # None -> searched for under data_urdf/ by robot_name
 HAND_LINK_NAME_MAP: dict[str, str] = {}   # transform key -> URDF link name, only if they differ
 HAND_COLOR = (235, 190, 150, 255)
+
+# --- IK (node C) ---------------------------------------------------------------
+TOOL_LEFT = "tool_left"                 # tool frame in pib.yml that the grasp palm is matched to
+PALM_LINK_ROBOT = "d01_l_palm_left"     # palm link in the pib planning URDF
+# Pose of the robot's palm frame expressed in the grasp model's urdf_palm_left frame
+# (identity = same frame, as stated for the renamed links). Change if their axes differ.
+HAND_PALM_TO_ROBOT_PALM = np.eye(4)
+# Pose of tool_left in the palm link frame. None -> derived from the planning URDF.
+PALM_TO_TOOL: np.ndarray | None = None
+OBJECT_XY_LIST = [OBJECT_XY]            # object positions on the table to try [m, root frame]
+YAW_SAMPLES_DEG = tuple(range(0, 360, 45))   # object yaw about the vertical axis to try
+IK_NUM_SEEDS = 32
+IK_MAX_BATCH = 256                      # IK problems per solver call (last batch is padded)
+IK_POS_TOL = 0.005                      # extra acceptance check on top of cuRobo's own success [m]
+IK_ROT_TOL = 0.10                       # [rad]; only applied if the result reports rotation_error
+IK_TABLE_MARGIN = 0.005                 # table in the IK scene is this much lower, so the base
+                                        # spheres standing on it do not count as a collision
+OUTPUT_PATH = HERE / "reachable_grasps.json"
 
 # Hand skeleton: parent -> child links, for drawing (names as in predict_transform)
 PALM = "urdf_palm_left"
@@ -84,6 +106,31 @@ class GraspSet:
     def palm_T(self) -> np.ndarray:     # (N, 4, 4)  == d01_l_palm_left in object frame
         return self.link_T[PALM]
 
+    def subset(self, idx) -> "GraspSet":
+        idx = np.asarray(idx)
+        return GraspSet(self.robot_name, self.object_name, self.source_index[idx], self.q[idx],
+                        {k: v[idx] for k, v in self.link_T.items()}, self.object_pc)
+
+
+@dataclass
+class RestPose:
+    """One way the object can rest on the table (which face is down).
+    world = Rz(yaw) @ R @ p_object, lowest object point exactly on the table top."""
+    R: np.ndarray                       # (3, 3) object frame -> upright frame
+    z_min: float                        # lowest object point after R, [m]
+    label: str
+
+    @property
+    def up(self) -> np.ndarray:         # world +z expressed in the object frame
+        return self.R[2]
+
+
+@dataclass
+class CollisionResult:
+    heights: np.ndarray                 # (N, K) lowest hand point above the table top [m]
+    valid: np.ndarray                   # (N, K) bool, heights >= TABLE_CLEARANCE
+    rests: list[RestPose]
+
 
 @dataclass
 class Scene:
@@ -108,6 +155,8 @@ class UrdfJoint:
     child: str
     origin: np.ndarray                  # 4x4, parent link -> joint frame
     axis: np.ndarray                    # (3,)
+    lower: float = -np.inf
+    upper: float = np.inf
 
 
 def _rpy_T(xyz, rpy) -> np.ndarray:
@@ -143,8 +192,11 @@ class HandKinematics:
                        floats(o.get("rpy") if o is not None else None, [0, 0, 0]))
             ax = j.find("axis")
             axis = np.array(floats(ax.get("xyz") if ax is not None else None, [0, 0, 1]), dtype=float)
+            lim = j.find("limit")
+            lo = float(lim.get("lower")) if lim is not None and lim.get("lower") is not None else -np.inf
+            hi = float(lim.get("upper")) if lim is not None and lim.get("upper") is not None else np.inf
             self.joints.append(UrdfJoint(j.get("name"), j.get("type"), j.find("parent").get("link"),
-                                         j.find("child").get("link"), T, axis / np.linalg.norm(axis)))
+                                         j.find("child").get("link"), T, axis / np.linalg.norm(axis), lo, hi))
         children = {}
         for j in self.joints:                           # document order is preserved
             children.setdefault(j.parent, []).append(j)
@@ -306,7 +358,7 @@ def _detect_scale(mesh, pc: np.ndarray) -> float:
 
 
 def load_object_geometry(grasps: GraspSet):
-    """Returns (trimesh or None, z_min of the object in its own frame, box_extents or None).
+    """Returns (display mesh or None, box_extents or None, trimesh of the object or None).
 
     The grasp poses are expressed in the object frame of the grasp model, so the mesh is used
     as-is (no re-centering); only its unit scale is adjusted. We sanity-check the mesh
@@ -319,7 +371,13 @@ def load_object_geometry(grasps: GraspSet):
             raise FileNotFoundError(msg)
         print(f"[object] WARNING: {msg} -> using box from object_pc bounds")
         lo, hi = grasps.object_pc.min(0), grasps.object_pc.max(0)
-        return None, float(lo[2]), hi - lo
+        try:
+            import trimesh
+            tm = trimesh.creation.box(extents=hi - lo)
+            tm.apply_translation((lo + hi) / 2)
+        except ImportError:
+            tm = None
+        return None, hi - lo, tm
 
     import trimesh
     mesh = trimesh.load(path, force="mesh")
@@ -334,12 +392,64 @@ def load_object_geometry(grasps: GraspSet):
     if dist.mean() > 0.003:
         print("[object] WARNING: object_pc does not lie on the mesh surface; the mesh frame/scale "
               "differs from the one used by the grasp model. Grasps would not match the object.")
-    return mesh, float(mesh.bounds[0, 2]), None
+    return mesh, None, mesh
 
 
-def object_pose_on_table(scene: Scene, z_min: float, xy, yaw_deg: float) -> np.ndarray:
-    """Object upright, lowest point resting on the table top."""
-    return make_T([xy[0], xy[1], scene.table_top_z - z_min], np.deg2rad(yaw_deg))
+def _R_align(u: np.ndarray, target=(0.0, 0.0, 1.0)) -> np.ndarray:
+    """Rotation matrix taking unit vector u onto target."""
+    u = np.asarray(u, float) / np.linalg.norm(u)
+    t = np.asarray(target, float)
+    v, c = np.cross(u, t), float(u @ t)
+    if c < -1 + 1e-9:                                   # opposite: 180 deg about any perpendicular
+        perp = np.array([1.0, 0, 0]) if abs(u[0]) < 0.9 else np.array([0, 1.0, 0])
+        a = np.cross(u, perp); a /= np.linalg.norm(a)
+        return 2 * np.outer(a, a) - np.eye(3)
+    K = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + K + K @ K / (1 + c)
+
+
+def _up_label(up: np.ndarray) -> str:
+    i = int(np.argmax(np.abs(up)))
+    if abs(up[i]) > 0.995:
+        return f"{'+' if up[i] > 0 else '-'}{'xyz'[i]} axis up"
+    return f"up=({up[0]:+.2f}, {up[1]:+.2f}, {up[2]:+.2f})"
+
+
+def compute_rest_poses(obj_tm, fallback_vertices: np.ndarray, max_poses: int = MAX_REST_POSES) -> list[RestPose]:
+    """Stable resting orientations of the object on a flat table (one per distinct face down).
+    Uses trimesh's stable-pose analysis (convex hull + centre of mass); falls back to the six
+    axis-aligned faces of the bounding box if that is unavailable."""
+    ups: list[tuple[float, np.ndarray]] = []
+    verts = fallback_vertices
+    if obj_tm is not None:
+        try:
+            import trimesh
+            T, prob = trimesh.poses.compute_stable_poses(obj_tm, n_samples=1, sigma=0.0)
+            ups = [(float(pk), np.asarray(Tk[:3, :3])[2].copy()) for Tk, pk in zip(T, prob)]
+            verts = obj_tm.convex_hull.vertices
+        except Exception as e:
+            print(f"[rest] stable-pose analysis failed ({e}); using the 6 bounding-box faces")
+    if not ups:
+        ups = [(1.0, sgn * np.eye(3)[i]) for i in range(3) for sgn in (1.0, -1.0)]
+    ups.sort(key=lambda t: -t[0])
+    kept: list[np.ndarray] = []
+    for _, u in ups:
+        u = u / np.linalg.norm(u)
+        if all(float(u @ k) < 0.999 for k in kept):
+            kept.append(u)
+    rests = []
+    for u in kept[:max_poses]:
+        R = _R_align(u)
+        rests.append(RestPose(R=R, z_min=float((verts @ R[2]).min()), label=_up_label(R[2])))
+    print(f"[rest] {len(rests)} resting orientations: {[r.label for r in rests]}")
+    return rests
+
+
+def object_pose_on_table(scene: Scene, rest: RestPose, xy, yaw_deg: float) -> np.ndarray:
+    """T_world_object: object resting on `rest`, lowest point on the table top, yaw about world z."""
+    T = make_T([xy[0], xy[1], scene.table_top_z - rest.z_min], np.deg2rad(yaw_deg))
+    T[:3, :3] = T[:3, :3] @ rest.R
+    return T
 
 
 def build_scene(grasps: GraspSet):
@@ -347,10 +457,48 @@ def build_scene(grasps: GraspSet):
     center = np.array([*TABLE_CENTER_XY, top - TABLE_THICKNESS / 2])
     size = np.array([*TABLE_SIZE_XY, TABLE_THICKNESS])
     scene = Scene(table_center=center, table_size=size)
-    mesh, z_min, box_extents = load_object_geometry(grasps)
-    scene.T_world_object = object_pose_on_table(scene, z_min, OBJECT_XY, OBJECT_YAW_DEG)
-    print(f"[scene] table top z = {top:.4f} m (root frame), object z_min = {z_min:.4f} m")
-    return scene, mesh, box_extents, z_min
+    mesh, box_extents, obj_tm = load_object_geometry(grasps)
+    print(f"[scene] table top z = {top:.4f} m (root frame)")
+    return scene, mesh, box_extents, obj_tm
+
+
+# =============================================================================
+# G: HAND vs TABLE COLLISION
+# =============================================================================
+def hand_collision_points(hand_meshes: dict, link_names) -> dict[str, np.ndarray]:
+    """Points representing each hand link in its own frame: vertices of the convex hull of the
+    link mesh (for a flat table the hull is equivalent to the mesh and far cheaper)."""
+    pts = {}
+    for name in link_names:
+        m = hand_meshes.get(name)
+        if m is None:                                   # no mesh: 1 cm ball around the link origin
+            print(f"[collision] WARNING: no mesh for {name}; using a 1 cm ball at its origin")
+            pts[name] = 0.01 * np.vstack([np.eye(3), -np.eye(3)])
+            continue
+        try:
+            pts[name] = np.asarray(m.convex_hull.vertices)
+        except Exception:
+            pts[name] = np.asarray(m.vertices)
+    return pts
+
+
+def check_table_collisions(grasps: GraspSet, hand_pts: dict, rests: list[RestPose],
+                           clearance: float = TABLE_CLEARANCE) -> CollisionResult:
+    """For every (grasp, resting orientation): lowest hand point above the table top.
+    The table is treated as an infinite horizontal plane (the hand is far from its edges)."""
+    Rz = np.stack([r.R[2] for r in rests])              # (K, 3): world z of an object-frame point
+    zmin = np.array([r.z_min for r in rests])           # (K,)
+    heights = np.zeros((grasps.n, len(rests)))
+    for i in range(grasps.n):
+        P = np.concatenate([(grasps.link_T[l][i][:3, :3] @ p.T).T + grasps.link_T[l][i][:3, 3]
+                            for l, p in hand_pts.items()])           # (P, 3) in object frame
+        heights[i] = (P @ Rz.T).min(0) - zmin
+    valid = heights >= clearance
+    print(f"[collision] {int(valid.any(1).sum())}/{grasps.n} grasps have at least one collision-free "
+          f"resting orientation (clearance {clearance * 1e3:.0f} mm)")
+    for k, r in enumerate(rests):
+        print(f"[collision]   {r.label:>16}: {int(valid[:, k].sum()):3d} grasps collision-free")
+    return CollisionResult(heights, valid, rests)
 
 
 # =============================================================================
@@ -459,10 +607,16 @@ def _wxyz(T: np.ndarray) -> np.ndarray:
     return vtf.SO3.from_matrix(T[:3, :3]).wxyz
 
 
-def show(grasps: GraspSet, scene: Scene, mesh, box_extents, z_min: float, hand_meshes: dict,
-         port: int = 8080):
+def show(grasps: GraspSet, scene: Scene, mesh, box_extents, hand_meshes: dict,
+         result: CollisionResult, port: int = 8080):
+    """`grasps` and `result` contain only grasps with >=1 collision-free resting orientation."""
     import time
     import viser
+
+    rests = result.rests
+    # per grasp: collision-free resting orientations, most clearance first
+    rest_opts = [sorted(np.flatnonzero(result.valid[i]), key=lambda k: -result.heights[i, k])
+                 for i in range(grasps.n)]
 
     server = viser.ViserServer(port=port)
     server.scene.set_up_direction("+z")
@@ -481,10 +635,8 @@ def show(grasps: GraspSet, scene: Scene, mesh, box_extents, z_min: float, hand_m
     except Exception as e:  # display only, never fatal
         print(f"[viser] robot URDF not shown: {e}")
 
-    # --- everything object-related hangs under /object, so moving it moves all grasps
-    obj = server.scene.add_frame("/object", wxyz=_wxyz(scene.T_world_object),
-                                 position=scene.T_world_object[:3, 3], show_axes=True,
-                                 axes_length=0.05, axes_radius=0.002)
+    # --- everything object-related hangs under /object, so moving/rotating it moves all grasps
+    obj = server.scene.add_frame("/object", show_axes=True, axes_length=0.05, axes_radius=0.002)
     if mesh is not None:
         server.scene.add_mesh_trimesh("/object/mesh", mesh)
     else:
@@ -499,7 +651,7 @@ def show(grasps: GraspSet, scene: Scene, mesh, box_extents, z_min: float, hand_m
         T = grasps.palm_T[i]
         palm_handles.append(server.scene.add_frame(
             f"/object/palms/{i}", wxyz=_wxyz(T), position=T[:3, 3],
-            axes_length=0.02, axes_radius=0.0008))
+            axes_length=0.02, axes_radius=0.0008, visible=False))
 
     # --- selected grasp: hand meshes (per link), link frames, skeleton. Handles are created
     #     once and only moved when the slider changes.
@@ -512,7 +664,7 @@ def show(grasps: GraspSet, scene: Scene, mesh, box_extents, z_min: float, hand_m
         link_frame_h[name] = server.scene.add_frame(
             f"/object/selected/frames/{name}", wxyz=_wxyz(T0), position=T0[:3, 3],
             axes_length=0.04 if name == PALM else 0.015, axes_radius=0.0025 if name == PALM else 0.001,
-            visible=name not in hand_meshes)          # frames only where there is no mesh
+            visible=False)
     skeleton_h = {"h": None}
 
     def update_selected(k: int):
@@ -530,8 +682,11 @@ def show(grasps: GraspSet, scene: Scene, mesh, box_extents, z_min: float, hand_m
 
     # --- GUI
     g = server.gui
-    idx = g.add_slider("grasp", min=0, max=max(grasps.n - 1, 1), step=1, initial_value=0)
+    idx = g.add_slider("grasp (collision-free)", min=0, max=max(grasps.n - 1, 1), step=1, initial_value=0)
     info = g.add_text("original idx", initial_value=str(grasps.source_index[0]), disabled=True)
+    rest_sl = g.add_slider("resting face", min=0, max=max(len(rest_opts[0]) - 1, 1), step=1, initial_value=0)
+    rest_info = g.add_text("object orientation", initial_value="", disabled=True)
+    clear_info = g.add_text("hand-table clearance", initial_value="", disabled=True)
     mesh_cb = g.add_checkbox("hand mesh", bool(hand_meshes))
     frames_cb = g.add_checkbox("link frames", False)
     skel_cb = g.add_checkbox("skeleton", not hand_meshes)
@@ -541,18 +696,27 @@ def show(grasps: GraspSet, scene: Scene, mesh, box_extents, z_min: float, hand_m
     oyaw = g.add_slider("object yaw [deg]", min=-180, max=180, step=1, initial_value=OBJECT_YAW_DEG)
     coords = g.add_text("T_world_object", initial_value="", disabled=True)
 
+    def current():
+        i = int(idx.value)
+        opts = rest_opts[i]
+        j = min(int(rest_sl.value), len(opts) - 1)
+        return i, opts[j], j, len(opts)
+
     def refresh_object(_=None):
-        scene.T_world_object = object_pose_on_table(scene, z_min, (ox.value, oy.value), oyaw.value)
+        i, k, j, n_opts = current()
+        scene.T_world_object = object_pose_on_table(scene, rests[k], (ox.value, oy.value), oyaw.value)
         obj.wxyz = _wxyz(scene.T_world_object)
         obj.position = scene.T_world_object[:3, 3]
         p = scene.T_world_object[:3, 3]
         coords.value = f"xyz=({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f}) yaw={oyaw.value:.0f}"
+        rest_info.value = f"{rests[k].label}  ({j + 1}/{n_opts} valid)"
+        clear_info.value = f"{result.heights[i, k] * 1e3:.1f} mm"
 
     def refresh_visibility(_=None):
         for h in link_mesh_h.values():
             h.visible = mesh_cb.value
         for name, h in link_frame_h.items():
-            h.visible = frames_cb.value or (name not in hand_meshes) or (not mesh_cb.value)
+            h.visible = frames_cb.value or (name not in hand_meshes)
         if skeleton_h["h"] is not None:
             skeleton_h["h"].visible = skel_cb.value
         for h in palm_handles:
@@ -560,10 +724,14 @@ def show(grasps: GraspSet, scene: Scene, mesh, box_extents, z_min: float, hand_m
 
     @idx.on_update
     def _(_):
-        k = int(idx.value)
-        info.value = str(grasps.source_index[k])
-        update_selected(k)
+        i = int(idx.value)
+        info.value = str(grasps.source_index[i])
+        rest_sl.max = max(len(rest_opts[i]) - 1, 1)
+        rest_sl.value = 0
+        update_selected(i)
+        refresh_object()
 
+    rest_sl.on_update(refresh_object)
     for cb in (mesh_cb, frames_cb, skel_cb, all_palms):
         cb.on_update(refresh_visibility)
     for sl in (ox, oy, oyaw):
@@ -572,7 +740,7 @@ def show(grasps: GraspSet, scene: Scene, mesh, box_extents, z_min: float, hand_m
     refresh_object()
     update_selected(0)
     refresh_visibility()
-    print(f"[viser] open http://localhost:{port}   (Ctrl+C to quit)")
+    print(f"[viser] showing {grasps.n} collision-free grasps: http://localhost:{port}   (Ctrl+C to quit)")
     while True:
         time.sleep(1.0)
 
@@ -588,10 +756,27 @@ def main():
     hand_kin = HandKinematics(urdf)
     print(f"[hand] q order: {hand_kin.joint_names}")
 
+    # B: read in data (successful grasps, hand poses from FK)
     grasps = build_grasp_set(raw, hand_kin)
-    scene, mesh, box_extents, z_min = build_scene(grasps)
+
+    # scene: table + object, and the ways the object can rest on the table
+    scene, mesh, box_extents, obj_tm = build_scene(grasps)
+    box_corners = np.array([[x, y, z] for x in (grasps.object_pc[:, 0].min(), grasps.object_pc[:, 0].max())
+                            for y in (grasps.object_pc[:, 1].min(), grasps.object_pc[:, 1].max())
+                            for z in (grasps.object_pc[:, 2].min(), grasps.object_pc[:, 2].max())])
+    rests = compute_rest_poses(obj_tm, box_corners)
+
+    # G: hand vs table
     hand_meshes = load_hand_meshes(urdf, list(grasps.link_T))
-    show(grasps, scene, mesh, box_extents, z_min, hand_meshes)
+    hand_pts = hand_collision_points(hand_meshes, list(grasps.link_T))
+    result = check_table_collisions(grasps, hand_pts, rests)
+
+    keep = np.flatnonzero(result.valid.any(1))
+    if len(keep) == 0:
+        print("[collision] no grasp is collision-free for any resting orientation of the object.")
+        return
+    result_kept = CollisionResult(result.heights[keep], result.valid[keep], rests)
+    show(grasps.subset(keep), scene, mesh, box_extents, hand_meshes, result_kept)
 
 
 if __name__ == "__main__":
